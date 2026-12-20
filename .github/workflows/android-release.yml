@@ -43,6 +43,24 @@ jobs:
             robolectric-sdk-${{ env.ROBOLECTRIC_SDK }}-
             robolectric-sdk-
 
+      - name: Ensure Temporary Debug Keystore for CI
+        id: debug_ks
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run Unit & Robolectric Tests
         run: |
           set -o pipefail
@@ -65,8 +83,10 @@ jobs:
         id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
@@ -84,9 +104,21 @@ jobs:
       - name: Build Unsigned Release APK & AAB (Fallback when no signing secrets set)
         if: steps.keystore.outputs.signed != 'true'
         run: |
+          cat <<'EOF' > /tmp/vortex-unsigned.init.gradle
+          allprojects { proj ->
+            proj.plugins.withId('com.android.application') {
+              def components = proj.extensions.findByName('androidComponents')
+              if (components != null) {
+                components.finalizeDsl { dsl ->
+                  dsl.buildTypes.getByName('release').signingConfig = null
+                }
+              }
+            }
+          }
+          EOF
           ./gradlew :app:assembleRelease :app:bundleRelease \
-            -Pandroid.injected.signing.store.file="" \
-            --stacktrace || ./gradlew :app:assembleDebug --stacktrace
+            --init-script /tmp/vortex-unsigned.init.gradle \
+            --stacktrace
 
       - name: Collect Artifacts & Compute SHA-256 Checksums
         run: |
@@ -114,6 +146,10 @@ jobs:
             release-artifacts/*.aab
             release-artifacts/SHA256SUMS.txt
 
-      - name: Cleanup Keystore
+      - name: Cleanup Temporary Keystores & Init Script
         if: always()
-        run: rm -f my-upload-key.jks
+        run: |
+          rm -f my-upload-key.jks /tmp/vortex-unsigned.init.gradle /tmp/vortex-unit-tests.log
+          if [ "${{ steps.debug_ks.outputs.generated }}" = "true" ]; then
+            rm -f debug.keystore
+          fi
