@@ -63,7 +63,25 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        val enabledSdks = providers.systemProperty("robolectric.enabledSdks").orNull
+        if (!enabledSdks.isNullOrBlank()) {
+          it.systemProperty("robolectric.enabledSdks", enabledSdks)
+        }
+        val offline = providers.systemProperty("robolectric.offline").orNull
+        if (!offline.isNullOrBlank()) {
+          it.systemProperty("robolectric.offline", offline)
+        }
+        val depDir = providers.systemProperty("robolectric.dependency.dir").orNull
+        if (!depDir.isNullOrBlank()) {
+          it.systemProperty("robolectric.dependency.dir", depDir)
+        }
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
