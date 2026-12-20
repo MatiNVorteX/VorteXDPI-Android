@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">VorteX</string>
+    <string name="vpn_service_label">VorteX Tunnel</string>
+    <string name="notification_channel_name">VorteX Tunnel Status</string>
+    <string name="notification_channel_desc">Persistent notification while VorteX VPN or local proxy is active</string>
+    <string name="notification_action_disconnect">Disconnect</string>
+    <string name="notification_title_connected">VorteX Connected</string>
+    <string name="notification_title_connecting">VorteX Connecting…</string>
+    <string name="notification_title_recovering">VorteX Recovering Exit…</string>
+    <string name="notification_title_disconnected">VorteX Disconnected</string>
+</resources>

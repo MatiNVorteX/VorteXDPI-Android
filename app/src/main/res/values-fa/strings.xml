@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">VorteX</string>
+    <string name="vpn_service_label">تونل VorteX</string>
+    <string name="notification_channel_name">وضعیت تونل VorteX</string>
+    <string name="notification_channel_desc">اعلان دائمی هنگام فعال بودن VPN یا پروکسی محلی VorteX</string>
+    <string name="notification_action_disconnect">قطع اتصال</string>
+    <string name="notification_title_connected">VorteX متصل است</string>
+    <string name="notification_title_connecting">در حال اتصال VorteX…</string>
+    <string name="notification_title_recovering">بازیابی خروجی VorteX…</string>
+    <string name="notification_title_disconnected">VorteX قطع شد</string>
+</resources>

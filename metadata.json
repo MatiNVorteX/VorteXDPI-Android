@@ -1,0 +1,6 @@
+{
+  "name": "VorteX",
+  "description": "VorteX Android VPN, local proxy, Psiphon exit chain, TLS/ECH scanner, and WARP companion (vortex-rs v4.0.0 parity).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
