@@ -72,59 +72,114 @@ jobs:
           set -e
           if [ "$TEST_EXIT" -ne 0 ]; then
             if grep -qE "DefaultSdkProvider|android-all|DependencyResolver|UnknownHostException|ConnectException|SocketTimeoutException|Could not resolve|offline mode" /tmp/vortex-unit-tests.log; then
-              echo "::warning::Robolectric SDK ${ROBOLECTRIC_SDK} could not run or download in this CI environment; proceeding to release build."
+              echo "::warning::Robolectric SDK ${ROBOLECTRIC_SDK} could not run or download in this CI environment; proceeding to build signed APK."
             else
               echo "::error::Unit tests failed with exit code ${TEST_EXIT}."
               exit "$TEST_EXIT"
             fi
           fi
 
-      - name: Decode Release Keystore (if configured in Secrets)
+      - name: Resolve Release Signing Secrets
         id: keystore
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+          KS_B64="${KEYSTORE_BASE64:-$ANDROID_KEYSTORE_BASE64}"
+          KS_STORE_PASS="${KEYSTORE_PASSWORD:-$ANDROID_STORE_PASSWORD}"
+          KS_ALIAS="${KEY_ALIAS:-upload}"
+          KS_KEY_PASS="${KEY_PASSWORD:-$ANDROID_KEY_PASSWORD}"
+          if [ -n "$KS_B64" ] && [ -n "$KS_STORE_PASS" ] && [ -n "$KS_KEY_PASS" ]; then
+            echo "$KS_B64" | base64 --decode > my-upload-key.jks
             echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "alias=${KS_ALIAS}" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Release signing secrets not set; building installable debug-signed APK via temporary keystore."
           fi
 
       - name: Build Signed Release APK & AAB
         if: steps.keystore.outputs.signed == 'true'
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --stacktrace
-
-      - name: Build Unsigned Release APK & AAB (Fallback when no signing secrets set)
-        if: steps.keystore.outputs.signed != 'true'
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+          CI_KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
         run: |
-          cat <<'EOF' > /tmp/vortex-unsigned.init.gradle
+          cat <<'EOF' > /tmp/vortex-release-sign.init.gradle
           allprojects { proj ->
             proj.plugins.withId('com.android.application') {
               def components = proj.extensions.findByName('androidComponents')
               if (components != null) {
                 components.finalizeDsl { dsl ->
-                  dsl.buildTypes.getByName('release').signingConfig = null
+                  def releaseSigning = dsl.signingConfigs.getByName('release')
+                  def alias = System.getenv('CI_KEY_ALIAS')
+                  if (alias != null && !alias.isEmpty()) {
+                    releaseSigning.keyAlias = alias
+                  }
+                  dsl.buildTypes.getByName('release').signingConfig = releaseSigning
                 }
               }
             }
           }
           EOF
+          rm -f app/build/outputs/apk/release/*-unsigned.apk
           ./gradlew :app:assembleRelease :app:bundleRelease \
-            --init-script /tmp/vortex-unsigned.init.gradle \
+            --init-script /tmp/vortex-release-sign.init.gradle \
             --stacktrace
 
-      - name: Collect Artifacts & Compute SHA-256 Checksums
+      - name: Build Installable Debug-Signed Release APK & AAB (Fallback when no release secrets set)
+        if: steps.keystore.outputs.signed != 'true'
+        run: |
+          cat <<'EOF' > /tmp/vortex-debug-signed.init.gradle
+          allprojects { proj ->
+            proj.plugins.withId('com.android.application') {
+              def components = proj.extensions.findByName('androidComponents')
+              if (components != null) {
+                components.finalizeDsl { dsl ->
+                  dsl.buildTypes.getByName('release').signingConfig = dsl.signingConfigs.getByName('debugConfig')
+                }
+              }
+            }
+          }
+          EOF
+          rm -f app/build/outputs/apk/release/*-unsigned.apk
+          ./gradlew :app:assembleRelease :app:bundleRelease \
+            --init-script /tmp/vortex-debug-signed.init.gradle \
+            --stacktrace
+
+      - name: Verify APK Signature, Rename Artifacts & Compute SHA-256
         run: |
           mkdir -p release-artifacts
-          find app/build/outputs/apk -name "*.apk" -exec cp {} release-artifacts/ \;
-          find app/build/outputs/bundle -name "*.aab" -exec cp {} release-artifacts/ \;
+          rm -rf release-artifacts/*
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
+
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Expected signed APK not found at $APK_SRC"
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner tool not found in Android SDK build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$APK_SRC"
+
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            cp "$APK_SRC" release-artifacts/VorteXDPI-release-signed.apk
+            [ -f "$AAB_SRC" ] && cp "$AAB_SRC" release-artifacts/VorteXDPI-release-signed.aab
+          else
+            cp "$APK_SRC" release-artifacts/VorteXDPI-debug-signed.apk
+            [ -f "$AAB_SRC" ] && cp "$AAB_SRC" release-artifacts/VorteXDPI-debug-signed.aab
+          fi
+
           cd release-artifacts
           sha256sum * > SHA256SUMS.txt
           ls -lh
@@ -146,10 +201,10 @@ jobs:
             release-artifacts/*.aab
             release-artifacts/SHA256SUMS.txt
 
-      - name: Cleanup Temporary Keystores & Init Script
+      - name: Cleanup Temporary Keystores & Init Scripts
         if: always()
         run: |
-          rm -f my-upload-key.jks /tmp/vortex-unsigned.init.gradle /tmp/vortex-unit-tests.log
+          rm -f my-upload-key.jks /tmp/vortex-release-sign.init.gradle /tmp/vortex-debug-signed.init.gradle /tmp/vortex-unit-tests.log
           if [ "${{ steps.debug_ks.outputs.generated }}" = "true" ]; then
             rm -f debug.keystore
           fi
