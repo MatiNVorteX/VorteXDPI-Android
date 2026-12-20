@@ -1,5 +1,6 @@
 package com.example.diagnostics
 
+import com.example.core.VpnSocketProtector
 import com.example.model.StunProbeReport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,7 +13,7 @@ import java.security.SecureRandom
 
 /**
  * Real RFC 5389 STUN Binding Request/Response UDP probe.
- * Queries multiple STUN servers on the same local UDP socket to report:
+ * Queries multiple STUN servers on the same protected local UDP socket to report:
  * reachable, server, mapped_addr, rtt_ms, nat_hint (Cone vs Symmetric NAT), and message.
  */
 class StunProber {
@@ -30,7 +31,7 @@ class StunProber {
         var secondarySuccess: SingleProbe? = null
         var lastError = "UDP STUN timeout"
 
-        DatagramSocket().use { socket ->
+        VpnSocketProtector.createProtectedDatagramSocket().use { socket ->
             socket.soTimeout = 2_500
 
             for ((host, port) in stunServers) {

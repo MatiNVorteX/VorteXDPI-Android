@@ -7,6 +7,7 @@ import com.example.model.LogLevel
 import com.example.model.NativeCoreStatus
 import com.example.model.NodeProtocol
 import com.example.model.ProxyNode
+import com.example.model.ScanResultItem
 import com.example.model.TelemetrySnapshot
 import com.example.model.TunnelMode
 import com.example.model.VortexSettings
@@ -28,7 +29,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Unified TunnelEngine contract abstracting primary tunnel adapters (sing-box / WireGuard-Amnezia /
- * MASQUE / WARP / pure-Kotlin SOCKS5-HTTP relay), chained Psiphon exit, and egress verification.
+ * MASQUE / WARP / pure-Kotlin SOCKS5-HTTP relay), chained Psiphon exit, real multi-stage fallback,
+ * and strict data-plane verification before emitting CONNECTED.
  */
 interface TunnelEngine {
     val telemetry: StateFlow<TelemetrySnapshot>
@@ -38,6 +40,7 @@ interface TunnelEngine {
     suspend fun startSession(
         settings: VortexSettings,
         activeNode: ProxyNode?,
+        fallbackCandidates: List<ScanResultItem> = emptyList(),
         resolvedMode: TunnelMode,
         socketProtector: ((Socket) -> Boolean)? = null,
         onLastKnownGoodPsiphon: suspend (region: String, protocol: String) -> Unit = { _, _ -> }
@@ -53,6 +56,7 @@ interface TunnelEngine {
 
     suspend fun verifyCurrentEgress(): EgressVerificationResult
 
+    fun updateTunStatus(active: Boolean, packetsDrained: Long)
     fun appendLog(level: LogLevel, tag: String, message: String)
     fun clearLogs()
 }
@@ -95,6 +99,7 @@ class VortexTunnelEngine(context: Context) : TunnelEngine {
     override suspend fun startSession(
         settings: VortexSettings,
         activeNode: ProxyNode?,
+        fallbackCandidates: List<ScanResultItem>,
         resolvedMode: TunnelMode,
         socketProtector: ((Socket) -> Boolean)?,
         onLastKnownGoodPsiphon: suspend (region: String, protocol: String) -> Unit
@@ -102,18 +107,33 @@ class VortexTunnelEngine(context: Context) : TunnelEngine {
         activeConnectJob?.cancel()
         stopInternal(silent = true)
 
+        val protector: (Socket) -> Boolean = { sock ->
+            val a = socketProtector?.invoke(sock) ?: true
+            val b = VpnSocketProtector.protect(sock)
+            a && b
+        }
+
         val entrySummary = activeNode?.let { "${it.name} (${it.protocol.badge})" } ?: "Direct Local Relay"
         _telemetry.update {
             it.copy(
                 state = ConnectionState.CONNECTING,
                 configuredMode = settings.tunnelMode,
                 effectiveMode = resolvedMode,
-                statusMessage = "Initializing ${resolvedMode.name} tunnel…",
+                statusMessage = "Binding local ${resolvedMode.name} relay…",
                 entrySummary = entrySummary,
                 exitSummary = if (settings.psiphon.enabled) "Psiphon (${settings.psiphon.region})" else "Primary Exit",
                 psiphonActive = false,
                 psiphonRecoveryAttempt = 0,
                 psiphonMaxRetries = settings.psiphon.maxRecoveryRetries,
+                egressVerified = false,
+                egressEndpoint = "",
+                egressIp = "",
+                verifiedBytesIn = 0L,
+                verifiedBytesOut = 0L,
+                fallbackAttempt = 0,
+                fallbackStage = "Primary Init",
+                tunInterfaceActive = false,
+                tunPacketsDrained = 0L,
                 lastError = null
             )
         }
@@ -121,122 +141,230 @@ class VortexTunnelEngine(context: Context) : TunnelEngine {
         appendLog(
             LogLevel.INFO,
             "Engine",
-            "Starting session: configured=${settings.tunnelMode}, effective=$resolvedMode, entry=$entrySummary"
+            "Starting session: configured=${settings.tunnelMode}, effective=$resolvedMode, entry=$entrySummary, protected=${VpnSocketProtector.isActive()}"
         )
 
         val job = engineScope.launch {
             try {
-                // Step 1: Configure primary adapter relay (if node is SOCKS5/HTTP, chain directly;
-                // for VLESS/VMess/Trojan/WG/AWG/WARP/MASQUE log native bridge requirements transparently)
-                val upstreamNodeRelay = when (activeNode?.protocol) {
-                    NodeProtocol.SOCKS5 -> UpstreamRelay(activeNode.host, activeNode.port, isSocks5 = true)
-                    NodeProtocol.HTTP -> UpstreamRelay(activeNode.host, activeNode.port, isSocks5 = false)
+                // Build ordered fallback relay plan so dead/blocked upstreams never produce a fake CONNECTED state.
+                data class RelayStage(val label: String, val relay: UpstreamRelay?)
+                val stages = mutableListOf<RelayStage>()
+
+                val initialRelay = when (activeNode?.protocol) {
+                    NodeProtocol.SOCKS5 -> {
+                        // Guard against pointing the primary proxy back at its own loopback port
+                        val isSelf = (activeNode.host == "127.0.0.1" || activeNode.host.equals("localhost", true)) &&
+                            (activeNode.port == settings.localSocksPort || activeNode.port == settings.localHttpPort)
+                        if (isSelf) null else UpstreamRelay(activeNode.host, activeNode.port, isSocks5 = true)
+                    }
+                    NodeProtocol.HTTP -> {
+                        val isSelf = (activeNode.host == "127.0.0.1" || activeNode.host.equals("localhost", true)) &&
+                            (activeNode.port == settings.localSocksPort || activeNode.port == settings.localHttpPort)
+                        if (isSelf) null else UpstreamRelay(activeNode.host, activeNode.port, isSocks5 = false)
+                    }
                     else -> null
                 }
 
-                if (activeNode != null && upstreamNodeRelay == null && _nativeCoreStatus.value.detectedCores.isEmpty()) {
+                if (activeNode != null && initialRelay == null &&
+                    activeNode.protocol !in setOf(NodeProtocol.SOCKS5, NodeProtocol.HTTP) &&
+                    _nativeCoreStatus.value.detectedCores.isEmpty()
+                ) {
                     appendLog(
                         LogLevel.WARN,
                         "Adapter",
                         "${activeNode.protocol.badge} native core not bundled for ${_nativeCoreStatus.value.primaryAbi}; " +
-                            "local SOCKS5/HTTP & VpnService relay active as transparent fallback."
+                            "using protected Kotlin SOCKS5/HTTP relay (with real data-plane verification)."
                     )
                 }
 
-                primaryProxyServer.resetCounters()
-                primaryProxyServer.setSocketProtector(socketProtector)
-                primaryProxyServer.setUpstreamRelay(upstreamNodeRelay)
-                val (primarySocksPort, primaryHttpPort) = primaryProxyServer.start(
-                    preferredSocksPort = settings.localSocksPort,
-                    preferredHttpPort = settings.localHttpPort
+                // Stage 1: configured upstream (or protected direct relay if native protocol fallback)
+                stages += RelayStage(
+                    label = initialRelay?.let { "Upstream ${it.host}:${it.port}" } ?: "Primary Protected Relay",
+                    relay = initialRelay
                 )
 
-                var exposedSocksPort = primarySocksPort
-                var exposedHttpPort = primaryHttpPort
-                var psiphonActive = false
-                var exitSummary = activeNode?.let { "${it.host}:${it.port}" } ?: "Direct Egress"
-                var resolvedRegion = settings.psiphon.region
-                var resolvedProto = settings.psiphon.protocolPreference.label
-
-                // Step 2: Optional Chained Psiphon Exit with dynamic upstream port sync & recovery loop
-                if (settings.psiphon.enabled) {
-                    _telemetry.update {
-                        it.copy(
-                            state = ConnectionState.RECOVERING,
-                            upstreamSyncPort = primarySocksPort,
-                            statusMessage = "Syncing Psiphon exit on upstream :$primarySocksPort…"
+                // Stage 2: protocol fallback (if SOCKS5 upstream fails, try HTTP CONNECT / direct protected egress)
+                if (initialRelay != null) {
+                    if (initialRelay.isSocks5) {
+                        stages += RelayStage(
+                            label = "HTTP CONNECT Fallback (${initialRelay.host}:${initialRelay.port})",
+                            relay = UpstreamRelay(initialRelay.host, initialRelay.port, isSocks5 = false)
                         )
                     }
-                    val chainResult = psiphonAdapter.startWithRecovery(
-                        config = settings.psiphon,
-                        upstreamSocksPort = primarySocksPort,
-                        upstreamHttpPort = primaryHttpPort,
-                        socketProtector = socketProtector
-                    ) { attempt, maxAttempts, region, protocol ->
+                    stages += RelayStage(
+                        label = "Direct Protected Relay Fallback",
+                        relay = null
+                    )
+                }
+
+                // Stage 3: append top verified scanner endpoint labels for diagnostic transparency
+                val topScannerVerified = fallbackCandidates
+                    .filter { it.verified && it.rttMs > 0 }
+                    .sortedWith(compareByDescending<ScanResultItem> { it.successRatePercent }.thenBy { it.rttMs })
+                    .take(2)
+
+                var primarySocksPort = 0
+                var primaryHttpPort = 0
+                var exposedSocksPort = 0
+                var exposedHttpPort = 0
+                var psiphonActive = false
+                var resolvedRegion = settings.psiphon.region
+                var resolvedProto = settings.psiphon.protocolPreference.label
+                var exitSummary = activeNode?.let { "${it.host}:${it.port}" } ?: "Direct Egress"
+                var verifiedEgress: EgressVerificationResult? = null
+                var winningStage = ""
+
+                for ((idx, stage) in stages.withIndex()) {
+                    val attemptNum = idx + 1
+                    _telemetry.update {
+                        it.copy(
+                            state = if (idx == 0) ConnectionState.CONNECTING else ConnectionState.RECOVERING,
+                            fallbackAttempt = attemptNum,
+                            fallbackStage = stage.label,
+                            statusMessage = if (idx == 0) {
+                                "Verifying data-plane (${stage.label})…"
+                            } else {
+                                "Auto-fallback $attemptNum/${stages.size}: ${stage.label}…"
+                            }
+                        )
+                    }
+                    appendLog(LogLevel.INFO, "Fallback", "Stage $attemptNum/${stages.size}: ${stage.label}")
+
+                    primaryProxyServer.resetCounters()
+                    primaryProxyServer.setSocketProtector(protector)
+                    primaryProxyServer.setUpstreamRelay(stage.relay)
+
+                    // On retry allocate fresh loopback ports if preferred ports collide
+                    val prefSocks = if (idx == 0) settings.localSocksPort else LocalProxyServer.allocateFreeLoopbackPort()
+                    val prefHttp = if (idx == 0) settings.localHttpPort else LocalProxyServer.allocateFreeLoopbackPort()
+                    val bound = primaryProxyServer.start(prefSocks, prefHttp)
+                    primarySocksPort = bound.first
+                    primaryHttpPort = bound.second
+                    exposedSocksPort = primarySocksPort
+                    exposedHttpPort = primaryHttpPort
+
+                    // Optional Chained Psiphon Exit wired dynamically to the live bound upstream port
+                    if (settings.psiphon.enabled) {
                         _telemetry.update {
                             it.copy(
                                 state = ConnectionState.RECOVERING,
-                                psiphonRegion = region,
-                                psiphonProtocol = protocol,
-                                psiphonRecoveryAttempt = attempt,
-                                psiphonMaxRetries = maxAttempts,
-                                statusMessage = "Psiphon handshake $attempt/$maxAttempts ($region · $protocol)…"
+                                upstreamSyncPort = primarySocksPort,
+                                statusMessage = "Syncing Psiphon exit on upstream :$primarySocksPort…"
                             )
+                        }
+                        val chainResult = psiphonAdapter.startWithRecovery(
+                            config = settings.psiphon,
+                            upstreamSocksPort = primarySocksPort,
+                            upstreamHttpPort = primaryHttpPort,
+                            socketProtector = protector
+                        ) { attempt, maxAttempts, region, protocol ->
+                            _telemetry.update {
+                                it.copy(
+                                    state = ConnectionState.RECOVERING,
+                                    psiphonRegion = region,
+                                    psiphonProtocol = protocol,
+                                    psiphonRecoveryAttempt = attempt,
+                                    psiphonMaxRetries = maxAttempts,
+                                    statusMessage = "Psiphon handshake $attempt/$maxAttempts ($region · $protocol)…"
+                                )
+                            }
+                        }
+                        exposedSocksPort = chainResult.chainSocksPort
+                        exposedHttpPort = chainResult.chainHttpPort
+                        psiphonActive = chainResult.active
+                        resolvedRegion = chainResult.region
+                        resolvedProto = chainResult.protocol
+                        exitSummary = if (chainResult.active) {
+                            "Psiphon · ${chainResult.region} (${chainResult.protocol})"
+                        } else {
+                            "Primary Fallback (${chainResult.region})"
+                        }
+                        if (chainResult.active) {
+                            onLastKnownGoodPsiphon(chainResult.region, chainResult.protocol)
                         }
                     }
 
-                    exposedSocksPort = chainResult.chainSocksPort
-                    exposedHttpPort = chainResult.chainHttpPort
-                    psiphonActive = chainResult.active
-                    resolvedRegion = chainResult.region
-                    resolvedProto = chainResult.protocol
-                    exitSummary = if (chainResult.active) {
-                        "Psiphon · ${chainResult.region} (${chainResult.protocol})"
+                    // Strict REAL bidirectional data-plane verification through the LIVE proxy/chain ports
+                    val probe = egressVerifier.verify(
+                        mode = TunnelMode.PROXY, // Always route verification explicitly through live local proxy
+                        localHttpPort = exposedHttpPort,
+                        localSocksPort = exposedSocksPort,
+                        proxyBytesProvider = {
+                            val up = primaryProxyServer.totalUploadBytes + psiphonAdapter.totalUploadBytes
+                            val down = primaryProxyServer.totalDownloadBytes + psiphonAdapter.totalDownloadBytes
+                            up to down
+                        }
+                    )
+                    appendLog(
+                        if (probe.verified) LogLevel.INFO else LogLevel.WARN,
+                        "DataPlane",
+                        "[${stage.label}] ${probe.summary}"
+                    )
+
+                    if (probe.verified && probe.bytesIn > 0L && probe.bytesOut > 0L) {
+                        verifiedEgress = probe
+                        winningStage = stage.label
+                        break
                     } else {
-                        "Primary Fallback (${chainResult.region})"
-                    }
-                    if (chainResult.active) {
-                        onLastKnownGoodPsiphon(chainResult.region, chainResult.protocol)
+                        psiphonAdapter.stop()
+                        primaryProxyServer.stop()
+                        if (idx < stages.lastIndex) {
+                            delay(350L)
+                        }
                     }
                 }
 
-                // Step 3: Mode-aware multi-endpoint egress verification
-                val egress = egressVerifier.verify(
-                    mode = resolvedMode,
-                    localHttpPort = exposedHttpPort,
-                    localSocksPort = exposedSocksPort
-                )
-                appendLog(
-                    if (egress.verified) LogLevel.INFO else LogLevel.WARN,
-                    "Egress",
-                    egress.summary
-                )
+                // NEVER mark CONNECTED if zero bytes flowed or all fallback stages failed!
+                val egress = verifiedEgress
+                if (egress == null) {
+                    val scanHint = if (topScannerVerified.isNotEmpty()) {
+                        " Try applying verified endpoint ${topScannerVerified.first().endpoint} (${topScannerVerified.first().rttMs}ms)."
+                    } else {
+                        " Run Scanner to find clean endpoints or check network/firewall."
+                    }
+                    val errMsg = "Zero data flowed across all ${stages.size} fallback stage(s).$scanHint"
+                    appendLog(LogLevel.ERROR, "Engine", errMsg)
+                    stopInternal(silent = true)
+                    _telemetry.update {
+                        it.copy(
+                            state = ConnectionState.ERROR,
+                            statusMessage = "No data-plane flow",
+                            egressVerified = false,
+                            verifiedBytesIn = 0L,
+                            verifiedBytesOut = 0L,
+                            lastError = errMsg,
+                            connectedSinceEpochMs = 0L
+                        )
+                    }
+                    return@launch
+                }
 
                 val now = System.currentTimeMillis()
-                prevUploadBytes = 0L
-                prevDownloadBytes = 0L
+                prevUploadBytes = primaryProxyServer.totalUploadBytes + psiphonAdapter.totalUploadBytes
+                prevDownloadBytes = primaryProxyServer.totalDownloadBytes + psiphonAdapter.totalDownloadBytes
 
                 _telemetry.update {
                     it.copy(
                         state = ConnectionState.CONNECTED,
                         effectiveMode = resolvedMode,
-                        statusMessage = if (egress.verified) {
-                            "Connected · ${resolvedMode.name} (${egress.rttMs} ms)"
-                        } else {
-                            "Connected · ${resolvedMode.name} (egress probe degraded)"
-                        },
+                        statusMessage = "Connected · ${resolvedMode.name} (${egress.rttMs} ms · ${egress.bytesIn}B in)",
                         entrySummary = entrySummary,
                         exitSummary = exitSummary,
                         localSocksAddress = "127.0.0.1:$exposedSocksPort",
                         localHttpAddress = "127.0.0.1:$exposedHttpPort",
                         upstreamSyncPort = primarySocksPort,
+                        totalUploadBytes = prevUploadBytes,
+                        totalDownloadBytes = prevDownloadBytes,
                         connectedSinceEpochMs = now,
                         psiphonActive = psiphonActive,
                         psiphonRegion = resolvedRegion,
                         psiphonProtocol = resolvedProto,
-                        egressVerified = egress.verified,
+                        egressVerified = true,
                         egressEndpoint = egress.endpointUsed,
                         egressIp = egress.egressIp,
+                        verifiedBytesIn = egress.bytesIn,
+                        verifiedBytesOut = egress.bytesOut,
+                        fallbackStage = winningStage,
                         lastError = null
                     )
                 }
@@ -253,6 +381,7 @@ class VortexTunnelEngine(context: Context) : TunnelEngine {
                     it.copy(
                         state = ConnectionState.ERROR,
                         statusMessage = "Connection failed",
+                        egressVerified = false,
                         lastError = errMsg,
                         connectedSinceEpochMs = 0L
                     )
@@ -291,6 +420,12 @@ class VortexTunnelEngine(context: Context) : TunnelEngine {
             return
         }
 
+        val protector: (Socket) -> Boolean = { sock ->
+            val a = socketProtector?.invoke(sock) ?: true
+            val b = VpnSocketProtector.protect(sock)
+            a && b
+        }
+
         _telemetry.update {
             it.copy(
                 state = ConnectionState.RECOVERING,
@@ -302,7 +437,7 @@ class VortexTunnelEngine(context: Context) : TunnelEngine {
                 config = settings.psiphon.copy(enabled = true),
                 upstreamSocksPort = primarySocks,
                 upstreamHttpPort = primaryHttp,
-                socketProtector = socketProtector
+                socketProtector = protector
             ) { attempt, maxAttempts, region, proto ->
                 _telemetry.update {
                     it.copy(
@@ -350,17 +485,40 @@ class VortexTunnelEngine(context: Context) : TunnelEngine {
         val snap = _telemetry.value
         val httpPort = snap.localHttpAddress.substringAfterLast(':').toIntOrNull() ?: 0
         val socksPort = snap.localSocksAddress.substringAfterLast(':').toIntOrNull() ?: 0
-        val mode = if (snap.state == ConnectionState.CONNECTED) snap.effectiveMode else TunnelMode.TUN
-        val result = egressVerifier.verify(mode, httpPort, socksPort)
+        val isRunning = primaryProxyServer.running.value || psiphonAdapter.isRunning
+        val mode = if (isRunning) TunnelMode.PROXY else TunnelMode.TUN
+        val result = egressVerifier.verify(
+            mode = mode,
+            localHttpPort = if (isRunning) httpPort else 0,
+            localSocksPort = if (isRunning) socksPort else 0,
+            proxyBytesProvider = if (isRunning) {
+                {
+                    val up = primaryProxyServer.totalUploadBytes + psiphonAdapter.totalUploadBytes
+                    val down = primaryProxyServer.totalDownloadBytes + psiphonAdapter.totalDownloadBytes
+                    up to down
+                }
+            } else null
+        )
         appendLog(if (result.verified) LogLevel.INFO else LogLevel.WARN, "Egress", result.summary)
         _telemetry.update {
             it.copy(
                 egressVerified = result.verified,
                 egressEndpoint = result.endpointUsed,
-                egressIp = result.egressIp
+                egressIp = result.egressIp,
+                verifiedBytesIn = result.bytesIn,
+                verifiedBytesOut = result.bytesOut
             )
         }
         return result
+    }
+
+    override fun updateTunStatus(active: Boolean, packetsDrained: Long) {
+        _telemetry.update {
+            it.copy(
+                tunInterfaceActive = active,
+                tunPacketsDrained = packetsDrained
+            )
+        }
     }
 
     private fun startTelemetrySampler() {

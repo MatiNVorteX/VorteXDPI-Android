@@ -1,5 +1,6 @@
 package com.example.data
 
+import com.example.core.VpnSocketProtector.withVpnProtection
 import com.example.model.ProxyNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -15,6 +16,7 @@ import java.util.concurrent.TimeUnit
 class SubscriptionFetcher {
 
     private val client = OkHttpClient.Builder()
+        .withVpnProtection()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .callTimeout(15, TimeUnit.SECONDS)

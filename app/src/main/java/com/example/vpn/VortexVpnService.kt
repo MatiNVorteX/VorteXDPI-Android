@@ -15,9 +15,11 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.core.VortexRuntime
+import com.example.core.VpnSocketProtector
 import com.example.data.VortexRepository
 import com.example.model.ConnectionState
 import com.example.model.LogLevel
+import com.example.model.NodeProtocol
 import com.example.model.SplitTunnelMode
 import com.example.model.TunnelMode
 import com.example.model.VortexSettings
@@ -28,26 +30,40 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.FileInputStream
+import java.io.IOException
 
 /**
  * Production Android VpnService + Foreground Service for VorteX.
- * - Supports TUN (VpnService ParcelFileDescriptor + per-app split-tunneling + HTTP proxy bridge)
- *   AND Local Proxy (127.0.0.1 SOCKS5/HTTP) modes cleanly.
- * - Displays a persistent Foreground Service notification with a live Disconnect action.
- * - Guarantees clean teardown of ParcelFileDescriptor, proxy sockets, Psiphon chain, and coroutines
- *   on ACTION_DISCONNECT, onRevoke(), and onDestroy().
+ *
+ * Fixes against routing loops & dead data-plane:
+ * 1. Registers `VpnSocketProtector` globally in `onCreate()` and clears in `onDestroy()` so every
+ *    outbound socket (primary tunnel, scanner, STUN, DoH/ECH, WARP API, Psiphon) calls `protect()`.
+ * 2. Fixes Android's mutual exclusivity bug between `addAllowedApplication()` and
+ *    `addDisallowedApplication()` in `VpnService.Builder`.
+ * 3. Uses realistic MTU (1280 for WARP/MASQUE, 1420 for TCP/TLS), clean DNS servers, and proper
+ *    LAN-bypass route handling so loopback (`127.0.0.1`) & local LAN never loop into TUN.
+ * 4. Runs a real data-plane verification through the active local proxy/chain BEFORE declaring
+ *    CONNECTED, and drains the TUN fd cleanly so the kernel buffer never stalls.
  */
 class VortexVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var tunDrainJob: Job? = null
     private var telemetryObserverJob: Job? = null
     private var sessionJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        VpnSocketProtector.register(
+            onProtectSocket = { socket -> protect(socket) },
+            onProtectDatagram = { datagram -> protect(datagram) },
+            onProtectFd = { fd -> protect(fd) }
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -75,6 +91,7 @@ class VortexVpnService : VpnService() {
 
     private fun startTunnelSession(requestedMode: TunnelMode) {
         sessionJob?.cancel()
+        closeTunInterface()
         val engine = VortexRuntime.engine(applicationContext)
         val repository = VortexRepository.getInstance(applicationContext)
 
@@ -83,6 +100,7 @@ class VortexVpnService : VpnService() {
         sessionJob = serviceScope.launch {
             val settings = repository.settingsFlow.first()
             val nodes = repository.nodesFlow.first()
+            val scanResults = repository.scanResultsFlow.first()
             val activeNode = nodes.firstOrNull { it.id == settings.activeNodeId } ?: nodes.firstOrNull()
 
             // Auto mode uses TUN if VpnService consent is already granted, else cleanly falls back to PROXY.
@@ -95,6 +113,7 @@ class VortexVpnService : VpnService() {
             engine.startSession(
                 settings = settings.copy(tunnelMode = requestedMode),
                 activeNode = activeNode,
+                fallbackCandidates = scanResults,
                 resolvedMode = effectiveMode,
                 socketProtector = { socket -> protect(socket) },
                 onLastKnownGoodPsiphon = { region, proto ->
@@ -104,63 +123,107 @@ class VortexVpnService : VpnService() {
 
             val snap = engine.telemetry.value
             if (snap.state == ConnectionState.CONNECTED && effectiveMode == TunnelMode.TUN) {
-                val httpPort = snap.localHttpAddress.substringAfterLast(':').toIntOrNull() ?: 0
-                val established = establishTunInterface(settings, httpPort)
+                val liveHttpPort = snap.localHttpAddress.substringAfterLast(':').toIntOrNull() ?: 0
+                if (liveHttpPort !in 1..65535) {
+                    engine.appendLog(
+                        LogLevel.ERROR,
+                        "VpnService",
+                        "Refusing to establish TUN: local HTTP bridge port is invalid ($liveHttpPort)."
+                    )
+                    engine.stopSession("Invalid local proxy port")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return@launch
+                }
+
+                val mtu = when (activeNode?.protocol) {
+                    NodeProtocol.WARP, NodeProtocol.WIREGUARD, NodeProtocol.AMNEZIA_WG, NodeProtocol.MASQUE -> 1280
+                    else -> 1420
+                }
+
+                val established = establishTunInterface(settings, liveHttpPort, mtu)
                 if (!established) {
+                    engine.updateTunStatus(active = false, packetsDrained = 0L)
                     engine.appendLog(
                         LogLevel.WARN,
                         "VpnService",
-                        "TUN interface could not be established (permission revoked or unavailable); local proxy remains active."
+                        "TUN interface could not be established (permission revoked or OS rejected); verified Local Proxy remains active on 127.0.0.1:$liveHttpPort."
                     )
                 } else {
+                    engine.updateTunStatus(active = true, packetsDrained = 0L)
                     engine.appendLog(
                         LogLevel.INFO,
                         "VpnService",
-                        "TUN interface active (MTU 1420, splitMode=${settings.splitTunnel.mode}, dns=${settings.dns.primaryDns})"
+                        "TUN interface active (MTU $mtu, proxy=127.0.0.1:$liveHttpPort, splitMode=${settings.splitTunnel.mode}, dns=${settings.dns.primaryDns}, selfExcluded=true)"
                     )
+                    startTunDrainLoop(engine)
                 }
+            } else if (snap.state == ConnectionState.ERROR) {
+                closeTunInterface()
+                engine.updateTunStatus(active = false, packetsDrained = 0L)
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(
+                        getString(R.string.notification_title_disconnected),
+                        snap.lastError ?: "Connection failed"
+                    )
+                )
             }
         }
     }
 
-    private fun establishTunInterface(settings: VortexSettings, httpProxyPort: Int): Boolean {
+    private fun establishTunInterface(settings: VortexSettings, httpProxyPort: Int, mtu: Int): Boolean {
         closeTunInterface()
         return runCatching {
             val builder = Builder()
                 .setSession("VorteX v4.0.0")
-                .setMtu(1420)
+                .setMtu(mtu.coerceIn(1280, 1500))
                 .addAddress("10.88.0.2", 30)
-                .addRoute("0.0.0.0", 0)
                 .addDnsServer(settings.dns.primaryDns.ifBlank { "1.1.1.1" })
 
-            if (settings.dns.secondaryDns.isNotBlank()) {
+            if (settings.dns.secondaryDns.isNotBlank() && settings.dns.secondaryDns != settings.dns.primaryDns) {
                 runCatching { builder.addDnsServer(settings.dns.secondaryDns) }
             }
 
-            // Always exclude VorteX itself to prevent loopback routing loops
-            runCatching { builder.addDisallowedApplication(packageName) }
+            // Route configuration: exclude private LAN subnets when bypassLan is enabled so
+            // local gateway/loopback traffic never loops into TUN.
+            if (settings.dns.bypassLan) {
+                PUBLIC_NON_LAN_ROUTES.forEach { (prefix, mask) ->
+                    runCatching { builder.addRoute(prefix, mask) }
+                }
+            } else {
+                builder.addRoute("0.0.0.0", 0)
+            }
 
+            // Android VpnService.Builder forbids mixing addAllowedApplication() and addDisallowedApplication()!
             val selectedPackages = settings.splitTunnel.selectedPackages
                 .filter { it.isNotBlank() && it != packageName }
 
             when (settings.splitTunnel.mode) {
                 SplitTunnelMode.BYPASS_SELECTED -> {
+                    // Always exclude VorteX itself as a second safeguard against routing loops
+                    runCatching { builder.addDisallowedApplication(packageName) }
                     selectedPackages.forEach { pkg ->
                         runCatching { builder.addDisallowedApplication(pkg) }
                     }
                 }
                 SplitTunnelMode.ONLY_SELECTED -> {
                     if (selectedPackages.isNotEmpty()) {
+                        // In ONLY_SELECTED mode VorteX is naturally excluded because packageName is omitted.
                         selectedPackages.forEach { pkg ->
                             runCatching { builder.addAllowedApplication(pkg) }
                         }
+                    } else {
+                        // Empty allow-list fallback: protect self by disallowing only VorteX
+                        runCatching { builder.addDisallowedApplication(packageName) }
                     }
                 }
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && httpProxyPort in 1..65535) {
                 val bypassList = if (settings.dns.bypassLan) {
-                    listOf("localhost", "127.0.0.1", "10.*", "192.168.*", "172.16.*")
+                    listOf("localhost", "127.0.0.1", "10.*", "192.168.*", "172.16.*", "172.17.*", "172.18.*")
                 } else {
                     listOf("localhost", "127.0.0.1")
                 }
@@ -170,7 +233,43 @@ class VortexVpnService : VpnService() {
 
             vpnInterface = builder.establish()
             vpnInterface != null
-        }.getOrElse { false }
+        }.getOrElse { err ->
+            VortexRuntime.engine(applicationContext).appendLog(
+                LogLevel.ERROR,
+                "VpnService",
+                "TUN Builder failed: ${err.javaClass.simpleName}: ${err.message}"
+            )
+            false
+        }
+    }
+
+    /**
+     * Drains raw IP packets from the TUN ParcelFileDescriptor so the kernel ring buffer never
+     * stalls when no native libbox/tun2socks core is bundled, while counting drained frames.
+     */
+    private fun startTunDrainLoop(engine: com.example.core.VortexTunnelEngine) {
+        tunDrainJob?.cancel()
+        val pfd = vpnInterface ?: return
+        tunDrainJob = serviceScope.launch {
+            var packets = 0L
+            val buf = ByteArray(32 * 1024)
+            try {
+                FileInputStream(pfd.fileDescriptor).use { input ->
+                    while (isActive && vpnInterface != null) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        packets++
+                        if (packets == 1L || packets % 50L == 0L) {
+                            engine.updateTunStatus(active = true, packetsDrained = packets)
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+                // Normal shutdown when ParcelFileDescriptor is closed
+            } finally {
+                engine.updateTunStatus(active = false, packetsDrained = packets)
+            }
+        }
     }
 
     private fun observeTelemetryForNotification() {
@@ -207,12 +306,15 @@ class VortexVpnService : VpnService() {
         sessionJob?.cancel()
         telemetryObserverJob?.cancel()
         closeTunInterface()
+        VortexRuntime.engine(applicationContext).updateTunStatus(active = false, packetsDrained = 0L)
         VortexRuntime.engine(applicationContext).stopSession(reason)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun closeTunInterface() {
+        tunDrainJob?.cancel()
+        tunDrainJob = null
         runCatching { vpnInterface?.close() }
         vpnInterface = null
     }
@@ -230,10 +332,12 @@ class VortexVpnService : VpnService() {
         closeTunInterface()
         runCatching {
             val engine = VortexRuntime.engine(applicationContext)
+            engine.updateTunStatus(active = false, packetsDrained = 0L)
             if (engine.telemetry.value.state != ConnectionState.DISCONNECTED) {
                 engine.stopNow("Service destroyed")
             }
         }
+        VpnSocketProtector.clear()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -306,6 +410,43 @@ class VortexVpnService : VpnService() {
         const val EXTRA_MODE = "extra_mode"
         private const val CHANNEL_ID = "vortex_tunnel_channel"
         private const val NOTIFICATION_ID = 4001
+
+        // Minimal CIDR set routing public internet while bypassing 10.0.0.0/8, 127.0.0.0/8,
+        // 172.16.0.0/12, and 192.168.0.0/16.
+        private val PUBLIC_NON_LAN_ROUTES = listOf(
+            "1.0.0.0" to 8,
+            "2.0.0.0" to 7,
+            "4.0.0.0" to 6,
+            "8.0.0.0" to 7,
+            "11.0.0.0" to 8,
+            "12.0.0.0" to 6,
+            "16.0.0.0" to 4,
+            "32.0.0.0" to 3,
+            "64.0.0.0" to 2,
+            "128.0.0.0" to 3,
+            "160.0.0.0" to 5,
+            "168.0.0.0" to 6,
+            "172.0.0.0" to 12,
+            "172.32.0.0" to 11,
+            "172.64.0.0" to 10,
+            "172.128.0.0" to 9,
+            "173.0.0.0" to 8,
+            "174.0.0.0" to 7,
+            "176.0.0.0" to 4,
+            "192.0.0.0" to 9,
+            "192.128.0.0" to 11,
+            "192.160.0.0" to 13,
+            "192.169.0.0" to 16,
+            "192.170.0.0" to 15,
+            "192.172.0.0" to 14,
+            "192.176.0.0" to 12,
+            "192.192.0.0" to 10,
+            "193.0.0.0" to 8,
+            "194.0.0.0" to 7,
+            "196.0.0.0" to 6,
+            "200.0.0.0" to 5,
+            "208.0.0.0" to 4
+        )
 
         fun startConnect(context: Context, mode: TunnelMode) {
             val intent = Intent(context, VortexVpnService::class.java).apply {

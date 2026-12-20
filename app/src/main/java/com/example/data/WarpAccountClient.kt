@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.util.Base64
+import com.example.core.VpnSocketProtector.withVpnProtection
 import com.example.model.NodeProtocol
 import com.example.model.ProxyNode
 import com.example.model.WarpCredentials
@@ -27,6 +28,7 @@ import java.util.concurrent.TimeUnit
 class WarpAccountClient {
 
     private val client = OkHttpClient.Builder()
+        .withVpnProtection()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.SECONDS)

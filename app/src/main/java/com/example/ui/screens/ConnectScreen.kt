@@ -163,12 +163,22 @@ fun ConnectScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     BentoSectionLabel(text = tr(lang, "mode_label"), icon = Icons.Default.Router)
-                    StatusPill(
-                        text = "${tr(lang, "mode_synced")}: ${telemetry.effectiveMode.name}",
-                        accentColor = MaterialTheme.colorScheme.primary,
-                        backgroundColor = MaterialTheme.colorScheme.primaryContainer,
-                        leadingDot = false
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (telemetry.tunInterfaceActive) {
+                            StatusPill(
+                                text = tr(lang, "tun_active_badge", telemetry.tunPacketsDrained),
+                                accentColor = vxColors.emerald,
+                                backgroundColor = vxColors.emeraldContainer,
+                                leadingDot = true
+                            )
+                        }
+                        StatusPill(
+                            text = "${tr(lang, "mode_synced")}: ${telemetry.effectiveMode.name}",
+                            accentColor = MaterialTheme.colorScheme.primary,
+                            backgroundColor = MaterialTheme.colorScheme.primaryContainer,
+                            leadingDot = false
+                        )
+                    }
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(
@@ -571,11 +581,22 @@ private fun HeroConnectCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (telemetry.egressIp.isNotBlank()) {
+                    if (isBusy && telemetry.fallbackStage.isNotBlank()) {
                         Spacer(Modifier.height(6.dp))
                         MonoValueText(
-                            text = "Egress: ${telemetry.egressIp}",
-                            color = LocalVortexColors.current.emerald,
+                            text = "${tr(lang, "fallback_stage_label")} #${telemetry.fallbackAttempt}: ${telemetry.fallbackStage}",
+                            color = LocalVortexColors.current.amber,
+                            fontSizeSp = 11
+                        )
+                    }
+                    if (telemetry.egressIp.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        val flowSuffix = if (telemetry.verifiedBytesIn > 0L || telemetry.verifiedBytesOut > 0L) {
+                            " · ↓${formatBytes(telemetry.verifiedBytesIn)} ↑${formatBytes(telemetry.verifiedBytesOut)}"
+                        } else ""
+                        MonoValueText(
+                            text = "Egress: ${telemetry.egressIp}$flowSuffix",
+                            color = if (telemetry.egressVerified) LocalVortexColors.current.emerald else LocalVortexColors.current.amber,
                             fontSizeSp = 11
                         )
                     }
@@ -585,7 +606,7 @@ private fun HeroConnectCard(
                             text = telemetry.lastError,
                             style = MaterialTheme.typography.bodySmall,
                             color = LocalVortexColors.current.coral,
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis
                         )
                     }

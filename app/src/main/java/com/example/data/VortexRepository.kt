@@ -181,12 +181,25 @@ class VortexRepository private constructor(context: Context) {
     }
 
     fun exportScanResultsCsv(results: List<ScanResultItem>): String {
-        val header = "endpoint,ip,port,sni,group,rtt_ms,handshake_ms,tls_verified,ech_supported,verified"
+        fun csvCell(value: Any?): String {
+            val s = value?.toString().orEmpty()
+            return if (s.contains(',') || s.contains('"') || s.contains('\n')) {
+                "\"${s.replace("\"", "\"\"")}\""
+            } else s
+        }
+        val header = listOf(
+            "endpoint", "ip", "port", "sni", "group", "protocol_hint",
+            "rtt_ms", "handshake_ms", "probes_passed", "probes_total", "success_rate_pct",
+            "tls_version", "alpn", "tls_verified", "ech_supported", "ech_detail",
+            "probe_stage", "error_message", "verified"
+        ).joinToString(",")
         val rows = results.map { r ->
             listOf(
-                r.endpoint, r.ip, r.port, r.sni, r.group,
-                r.rttMs, r.handshakeMs, r.tlsVerified, r.echSupported, r.verified
-            ).joinToString(",")
+                r.endpoint, r.ip, r.port, r.sni, r.group, r.protocolHint,
+                r.rttMs, r.handshakeMs, r.probesPassed, r.probesTotal, r.successRatePercent,
+                r.tlsVersion, r.alpnProtocol, r.tlsVerified, r.echSupported, r.echDetail,
+                r.probeStage, r.errorMessage.orEmpty(), r.verified
+            ).joinToString(",") { csvCell(it) }
         }
         return (listOf(header) + rows).joinToString("\n")
     }

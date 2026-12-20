@@ -105,11 +105,14 @@ class PsiphonChainAdapter(
                 )
                 val (boundSocks, boundHttp) = chainProxyServer.start(freshSocksPort, freshHttpPort)
 
-                // Verify live chained data-plane through the freshly bound local exit port
+                // Verify live chained data-plane with real bidirectional bytes through the freshly bound local exit port
                 val probe = egressVerifier.verify(
                     mode = TunnelMode.PROXY,
                     localHttpPort = boundHttp,
-                    localSocksPort = boundSocks
+                    localSocksPort = boundSocks,
+                    proxyBytesProvider = {
+                        chainProxyServer.totalUploadBytes to chainProxyServer.totalDownloadBytes
+                    }
                 )
                 coroutineContext.ensureActive()
 

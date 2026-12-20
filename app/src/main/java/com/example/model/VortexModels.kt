@@ -78,9 +78,10 @@ data class SubscriptionItem(
 )
 
 enum class ScanProbeType {
-    TCP_TLS,
-    SNI_ECH,
-    WARP_ENDPOINT
+    TLS_ECH,
+    HTTPS_SNI,
+    UDP_WARP_WG,
+    UDP_QUIC_MASQUE
 }
 
 @JsonClass(generateAdapter = true)
@@ -92,9 +93,20 @@ data class ScannerPreset(
     val targets: List<String>,
     val port: Int = 443,
     val sni: String = "cloudflare.com",
-    val probeType: ScanProbeType = ScanProbeType.SNI_ECH,
+    val probeType: ScanProbeType = ScanProbeType.TLS_ECH,
+    val defaultProtocol: NodeProtocol = NodeProtocol.VLESS,
     val maxConcurrency: Int = 8,
-    val timeoutMs: Int = 2500
+    val timeoutMs: Int = 2500,
+    val probesPerTarget: Int = 2
+)
+
+data class ScanOptions(
+    val concurrency: Int = 6,
+    val timeoutMs: Int = 2500,
+    val probesPerTarget: Int = 2,
+    val customTargets: String = "",
+    val customSni: String = "",
+    val customPort: Int? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -105,10 +117,19 @@ data class ScanResultItem(
     val port: Int,
     val sni: String,
     val group: String,
+    val protocolHint: String = "VLESS",
     val rttMs: Int,
     val handshakeMs: Int,
+    val probesPassed: Int = 0,
+    val probesTotal: Int = 1,
+    val successRatePercent: Int = 0,
+    val tlsVersion: String = "",
+    val alpnProtocol: String = "",
     val tlsVerified: Boolean,
     val echSupported: Boolean,
+    val echDetail: String = "",
+    val probeStage: String = "",
+    val errorMessage: String? = null,
     val verified: Boolean,
     val checkedAt: Long = System.currentTimeMillis()
 )
@@ -226,6 +247,12 @@ data class TelemetrySnapshot(
     val egressVerified: Boolean = false,
     val egressEndpoint: String = "",
     val egressIp: String = "",
+    val verifiedBytesIn: Long = 0L,
+    val verifiedBytesOut: Long = 0L,
+    val fallbackAttempt: Int = 0,
+    val fallbackStage: String = "",
+    val tunInterfaceActive: Boolean = false,
+    val tunPacketsDrained: Long = 0L,
     val lastError: String? = null,
     val speedHistoryDownKbps: List<Float> = List(24) { 0f },
     val speedHistoryUpKbps: List<Float> = List(24) { 0f }

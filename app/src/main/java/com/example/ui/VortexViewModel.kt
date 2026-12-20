@@ -27,6 +27,7 @@ import com.example.model.NativeCoreStatus
 import com.example.model.NodeProtocol
 import com.example.model.ProxyNode
 import com.example.model.PsiphonProtocol
+import com.example.model.ScanOptions
 import com.example.model.ScanResultItem
 import com.example.model.ScannerPreset
 import com.example.model.SplitTunnelMode
@@ -310,7 +311,19 @@ class VortexViewModel(application: Application) : AndroidViewModel(application) 
     fun pingNode(node: ProxyNode) {
         viewModelScope.launch {
             _pingingNodeIds.value = _pingingNodeIds.value + node.id
-            val rtt = scanner.pingSingleHost(node.host, node.port, node.tls, node.sni)
+            val isUdp = node.protocol in setOf(
+                NodeProtocol.WARP,
+                NodeProtocol.WIREGUARD,
+                NodeProtocol.AMNEZIA_WG,
+                NodeProtocol.MASQUE
+            )
+            val rtt = scanner.pingSingleHost(
+                host = node.host,
+                port = node.port,
+                tls = node.tls,
+                sni = node.sni,
+                isUdpProtocol = isUdp
+            )
             val updated = nodes.value.map {
                 if (it.id == node.id) it.copy(rttMs = rtt ?: -1, lastCheckedAt = System.currentTimeMillis())
                 else it
@@ -329,27 +342,35 @@ class VortexViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Scanner & Presets ---
 
-    fun startScan(preset: ScannerPreset, customTargets: String, customSni: String) {
+    fun startScan(preset: ScannerPreset, options: ScanOptions) {
         scanJob?.cancel()
         scanJob = viewModelScope.launch {
             val discovered = mutableListOf<ScanResultItem>()
-            engine.appendLog(LogLevel.INFO, "Scanner", "Starting scan preset '${preset.name}'…")
+            engine.appendLog(
+                LogLevel.INFO,
+                "Scanner",
+                "Starting '${preset.name}' (conc=${options.concurrency}, timeout=${options.timeoutMs}ms, probes=${options.probesPerTarget})…"
+            )
             try {
                 val finalList = scanner.scanPreset(
                     preset = preset,
-                    customTargetsCsv = customTargets,
-                    customSni = customSni,
+                    options = options,
                     onProgress = { _scanProgress.value = it },
                     onResult = { item ->
                         discovered.add(item)
                     }
                 )
                 repository.saveScanResults(finalList)
-                engine.appendLog(LogLevel.INFO, "Scanner", "Scan finished: ${finalList.size} reachable endpoints.")
+                val verifiedCount = finalList.count { it.verified }
+                engine.appendLog(
+                    LogLevel.INFO,
+                    "Scanner",
+                    "Scan finished: $verifiedCount/${finalList.size} verified endpoints."
+                )
             } catch (_: CancellationException) {
                 _scanProgress.value = ScanProgress(running = false)
                 if (discovered.isNotEmpty()) {
-                    repository.saveScanResults(discovered.sortedBy { it.rttMs })
+                    repository.saveScanResults(scanner.rankResults(discovered))
                 }
                 engine.appendLog(LogLevel.WARN, "Scanner", "Scan cancelled by user.")
             }
@@ -364,28 +385,47 @@ class VortexViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyScanResultToConfig(item: ScanResultItem) {
         viewModelScope.launch {
-            val isWarp = item.group.equals("WARP", ignoreCase = true) || item.endpoint.endsWith(":2408")
+            val resolvedProtocol = when {
+                item.protocolHint.equals("WARP", ignoreCase = true) -> NodeProtocol.WARP
+                item.protocolHint.equals("AWG", ignoreCase = true) ||
+                    item.group.equals("AmneziaWG", ignoreCase = true) -> NodeProtocol.AMNEZIA_WG
+                item.protocolHint.equals("MASQUE", ignoreCase = true) ||
+                    item.group.equals("MASQUE", ignoreCase = true) -> NodeProtocol.MASQUE
+                item.group.equals("WARP", ignoreCase = true) || item.port == 2408 -> NodeProtocol.WARP
+                else -> NodeProtocol.VLESS
+            }
+            val isWgFamily = resolvedProtocol == NodeProtocol.WARP || resolvedProtocol == NodeProtocol.AMNEZIA_WG
+            val isMasque = resolvedProtocol == NodeProtocol.MASQUE
             val newNode = ProxyNode(
-                name = "${item.group} ${item.ip} (${item.rttMs}ms)",
-                protocol = if (isWarp) NodeProtocol.WARP else NodeProtocol.VLESS,
+                name = "${item.group} ${item.ip} (${if (item.rttMs > 0) "${item.rttMs}ms" else "—"})",
+                protocol = resolvedProtocol,
                 host = item.ip,
-                port = if (isWarp) 2408 else item.port,
+                port = item.port,
                 sni = item.sni,
-                tls = !isWarp,
+                tls = !isWgFamily,
                 echEnabled = item.echSupported,
-                security = if (isWarp) "noise-ik" else "tls",
-                transport = if (isWarp) "udp" else "tcp",
+                security = if (isWgFamily) "noise-ik" else "tls",
+                transport = when {
+                    isWgFamily -> "udp"
+                    isMasque -> "quic"
+                    else -> "tcp"
+                },
+                alpn = item.alpnProtocol.ifBlank { if (isMasque) "h3" else "h2,http/1.1" },
                 group = "Scanner",
-                rttMs = item.rttMs,
+                rttMs = item.rttMs.takeIf { it > 0 },
                 lastCheckedAt = item.checkedAt
             )
             repository.saveNodes(listOf(newNode) + nodes.value)
             repository.updateSettings { it.copy(activeNodeId = newNode.id) }
-            if (isWarp && warpCredentials.value.isConfigured) {
-                repository.saveWarpCredentials(warpCredentials.value.copy(endpoint = "${item.ip}:2408"))
+            if (isWgFamily && warpCredentials.value.isConfigured) {
+                repository.saveWarpCredentials(
+                    warpCredentials.value.copy(endpoint = "${item.ip}:${item.port}")
+                )
             }
-            engine.appendLog(LogLevel.INFO, "Scanner", "Applied ${item.endpoint} (${item.rttMs} ms) as active entry node.")
-            _events.tryEmit(VortexUiEvent.ShowMessage("Applied ${item.endpoint} to active config"))
+            val protoNote = "${resolvedProtocol.badge} · ${item.ip}:${item.port}"
+            engine.appendLog(LogLevel.INFO, "Scanner", "Applied $protoNote (SNI=${item.sni}, ${item.rttMs} ms) to active config.")
+            val reconnectHint = if (telemetry.value.state == ConnectionState.CONNECTED) " — reconnect to apply" else ""
+            _events.tryEmit(VortexUiEvent.ShowMessage("Applied $protoNote$reconnectHint"))
         }
     }
 

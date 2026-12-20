@@ -331,13 +331,18 @@ class LocalProxyServer(
 
     private fun connectTarget(host: String, port: Int): Socket {
         val relay = upstreamRelay
-        if (relay != null && relay.port in 1..65535 &&
-            !(relay.host == "127.0.0.1" && (relay.port == _socksPort.value || relay.port == _httpPort.value))
-        ) {
+        val isSelfLoopback = relay != null &&
+            (relay.host == "127.0.0.1" || relay.host.equals("localhost", ignoreCase = true)) &&
+            (relay.port == _socksPort.value || relay.port == _httpPort.value)
+        if (relay != null && relay.port in 1..65535 && !isSelfLoopback) {
             return connectViaUpstreamRelay(relay, host, port)
         }
         val socket = Socket()
-        socketProtector?.invoke(socket)
+        socket.tcpNoDelay = true
+        val protected = (socketProtector?.invoke(socket) ?: true) && VpnSocketProtector.protect(socket)
+        if (!protected && VpnSocketProtector.isActive()) {
+            onLog("WARN: VpnService.protect() returned false for outbound $host:$port")
+        }
         socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
         socket.soTimeout = SOCKET_TIMEOUT_MS
         return socket
@@ -345,7 +350,14 @@ class LocalProxyServer(
 
     private fun connectViaUpstreamRelay(relay: UpstreamRelay, targetHost: String, targetPort: Int): Socket {
         val socket = Socket()
-        socketProtector?.invoke(socket)
+        socket.tcpNoDelay = true
+        val isLoopbackRelay = relay.host == "127.0.0.1" || relay.host.equals("localhost", ignoreCase = true)
+        if (!isLoopbackRelay) {
+            val protected = (socketProtector?.invoke(socket) ?: true) && VpnSocketProtector.protect(socket)
+            if (!protected && VpnSocketProtector.isActive()) {
+                onLog("WARN: VpnService.protect() returned false for upstream relay ${relay.host}:${relay.port}")
+            }
+        }
         socket.connect(InetSocketAddress(relay.host, relay.port), CONNECT_TIMEOUT_MS)
         socket.soTimeout = CONNECT_TIMEOUT_MS
 
